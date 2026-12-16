@@ -3,122 +3,113 @@
 declare(strict_types=1);
 
 use App\Models\User;
+use Carbon\CarbonImmutable;
 use Laravel\Sanctum\Sanctum;
-use Liberu\Billing\Invoicing\Models\Invoice;
-use Liberu\Billing\Invoicing\Models\PaymentPlan;
 
-it('manages invoices, schedules, payment plans, and invoice support through the invoicing API', function (): void {
+it('manages invoices, schedules, payment plans, and support records through the invoicing API', function (): void {
     $user = User::factory()->withPersonalTeam()->create();
-    $team = $user->ownedTeams()->sole();
-    $user->switchTeam($team);
+    $user->switchTeam($user->ownedTeams()->sole());
     Sanctum::actingAs($user, ['billing.invoicing.read', 'billing.invoicing.write']);
 
-    // Create draft invoice (overdue so late-fee endpoint works after finalization)
     $invoiceId = $this->postJson(route('billing.invoicing.store'), [
         'currency' => 'USD',
-        'due_at' => now()->subDays(5)->toIso8601String(),
-        'metadata' => ['source' => 'api'],
+        'due_at' => CarbonImmutable::now()->subDays(3)->toIso8601String(),
+        'metadata' => ['source' => 'api-test'],
     ])->assertCreated()
         ->assertJsonPath('data.type', 'billing-invoices')
-        ->assertJsonPath('data.attributes.currency', 'USD')
         ->json('data.id');
 
-    // List invoices
     $this->getJson(route('billing.invoicing.index', ['per_page' => 10]))
         ->assertOk()
         ->assertJsonPath('data.0.id', $invoiceId)
-        ->assertJsonPath('meta.current_page', 1);
+        ->assertJsonPath('meta.last_page', 1);
 
-    // Add line
-    $this->postJson(route('billing.invoicing.line', ['invoice' => $invoiceId]), [
-        'description' => 'Monthly Hosting',
+    $this->postJson(route('billing.invoicing.line', $invoiceId), [
+        'description' => 'Managed Hosting',
         'quantity' => 2,
         'unit_amount_minor' => 2500,
         'tax_rate' => 10,
     ])->assertOk()
-        ->assertJsonPath('data.attributes.subtotal_minor', 5000);
+        ->assertJsonPath('data.attributes.total_minor', 5500);
 
-    // Finalize invoice
-    $this->postJson(route('billing.invoicing.finalize', ['invoice' => $invoiceId]))
+    $this->postJson(route('billing.invoicing.finalize', $invoiceId))
         ->assertOk()
         ->assertJsonPath('data.attributes.status', 'finalized');
 
-    // Apply credit adjustment (covers credit branch)
-    $this->postJson(route('billing.invoicing.adjust', ['invoice' => $invoiceId]), [
+    $this->postJson(route('billing.invoicing.adjust', $invoiceId), [
         'amount_minor' => 500,
-        'reason' => 'Loyalty credit',
+        'reason' => 'Priority support',
+        'type' => 'adjustment',
+    ])->assertOk()
+        ->assertJsonPath('data.attributes.total_minor', 6000);
+
+    $this->postJson(route('billing.invoicing.adjust', $invoiceId), [
+        'amount_minor' => 1000,
+        'reason' => 'Promo credit',
         'type' => 'credit',
     ])->assertOk()
         ->assertJsonPath('data.attributes.total_minor', 5000);
 
-    // Apply late fee
-    $this->postJson(route('billing.invoicing.late-fee', ['invoice' => $invoiceId]), [
+    $this->postJson(route('billing.invoicing.late-fee', $invoiceId), [
         'amount_minor' => 250,
     ])->assertOk()
         ->assertJsonPath('data.attributes.total_minor', 5250);
 
-    // Generate document
-    $docId = $this->postJson(route('billing.invoicing.document', ['invoice' => $invoiceId]))
+    $documentId = $this->postJson(route('billing.invoicing.document', $invoiceId))
         ->assertOk()
         ->json('data.id');
 
-    // Deliver invoice
-    $this->postJson(route('billing.invoicing.deliver', ['invoice' => $invoiceId]), [
-        'destination' => 'client@example.com',
-        'document_id' => $docId,
-    ])->assertCreated();
+    $this->postJson(route('billing.invoicing.deliver', $invoiceId), [
+        'destination' => 'finance@example.test',
+        'document_id' => $documentId,
+    ])->assertCreated()
+        ->assertJsonPath('data.destination', 'finance@example.test');
 
-    // Create and run invoice schedule
     $scheduleId = $this->postJson(route('billing.invoicing.schedule'), [
         'frequency' => 'monthly',
-        'next_run_at' => now()->subMinute()->toIso8601String(),
+        'next_run_at' => CarbonImmutable::now()->subMinute()->toIso8601String(),
         'active' => true,
         'metadata' => [
             'currency' => 'USD',
-            'lines' => [['description' => 'Scheduled fee', 'quantity' => 1, 'unit_amount_minor' => 1500]],
+            'lines' => [
+                ['description' => 'Monthly Retainer', 'quantity' => 1, 'unit_amount_minor' => 3000],
+            ],
         ],
     ])->assertCreated()
         ->assertJsonPath('data.type', 'billing-invoice-schedules')
         ->json('data.id');
 
-    $this->postJson(route('billing.invoicing.schedule.run', ['schedule' => $scheduleId]))
+    $this->postJson(route('billing.invoicing.schedule.run', $scheduleId))
         ->assertOk()
-        ->assertJsonPath('data.type', 'billing-invoices')
         ->assertJsonPath('data.attributes.status', 'finalized');
 
-    // Create and run payment plan
-    $planId = $this->postJson(route('billing.invoicing.payment-plan.create'), [
+    $paymentPlanId = $this->postJson(route('billing.invoicing.payment-plan.create'), [
         'invoice_id' => (int) $invoiceId,
         'total_installments' => 2,
-        'frequency' => 'monthly',
-        'start_at' => now()->subMonths(2)->toIso8601String(),
+        'frequency' => 'weekly',
+        'start_at' => CarbonImmutable::now()->subWeeks(2)->toIso8601String(),
     ])->assertCreated()
         ->assertJsonPath('data.type', 'billing-payment-plans')
         ->json('data.id');
 
-    PaymentPlan::query()->whereKey($planId)->update(['next_due_at' => now()->subDay()]);
-
-    $this->postJson(route('billing.invoicing.payment-plan.run', ['paymentPlan' => $planId]))
+    $this->postJson(route('billing.invoicing.payment-plan.run', $paymentPlanId))
         ->assertOk()
-        ->assertJsonPath('data.type', 'billing-invoices')
         ->assertJsonPath('data.attributes.status', 'finalized');
 
-    // Create and list invoice support records
     $supportId = $this->postJson(route('billing.invoicing.support.store'), [
         'invoice_id' => (int) $invoiceId,
         'type' => 'tax',
-        'amount_minor' => 100,
+        'amount_minor' => 400,
         'currency' => 'USD',
-        'payload' => ['rate' => 10],
+        'payload' => ['jurisdiction' => 'UK'],
     ])->assertCreated()
         ->assertJsonPath('data.type', 'invoice-support')
         ->json('data.id');
 
-    $supportResponse = $this->getJson(route('billing.invoicing.support.index', ['per_page' => 10]))
+    $supportList = $this->getJson(route('billing.invoicing.support.index', ['per_page' => 10]))
         ->assertOk()
-        ->assertJsonPath('meta.per_page', 10);
+        ->assertJsonPath('meta.per_page', 10)
+        ->json('data');
 
-    expect(collect($supportResponse->json('data'))->pluck('id'))->toContain($supportId);
-
-    expect(Invoice::query()->whereKey($invoiceId)->exists())->toBeTrue();
+    expect(collect($supportList)->pluck('id')->contains($supportId))->toBeTrue();
 });
