@@ -3,7 +3,7 @@
   "name": "module-billing-invoicing-api",
   "display_name": "Billing Invoicing API",
   "description": "Sanctum-protected API adapter for Billing Invoicing.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "category": "presentation",
   "provider": "Liberu\\Billing\\Invoicing\\Api\\InvoicingApiServiceProvider",
   "requires": {
